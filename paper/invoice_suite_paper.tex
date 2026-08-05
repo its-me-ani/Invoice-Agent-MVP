@@ -1,0 +1,438 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning}
+
+\hypersetup{colorlinks=true, linkcolor=black, citecolor=blue, urlcolor=blue}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  keywordstyle=\color{blue!70!black},
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  tabsize=2,
+  xleftmargin=1.5em,
+  framexleftmargin=1em
+}
+
+\begin{document}
+
+\title{Invoice Suite: Building an Offline-First iOS Invoicing App with an Embedded Spreadsheet Engine}
+
+\author{
+\IEEEauthorblockN{Anirudh Sharma}
+\IEEEauthorblockA{Department of Computer Science and Engineering}
+}
+
+\maketitle
+
+\begin{abstract}
+Invoice Suite is a mobile invoicing application for iOS that works entirely offline. Instead of building a custom invoice editor from scratch, the app embeds SocialCalc---an open-source spreadsheet engine---inside a hybrid Ionic/Capacitor shell. This gives users full spreadsheet editing capabilities (formulas, formatting, multi-sheet workbooks) while the app wraps it with mobile-friendly controls, a template system, and local storage. This paper walks through the key engineering decisions behind the app: how we structured the codebase, how we adapted a desktop spreadsheet engine for mobile touch interaction, how documents are stored and retrieved without a server, how the build pipeline gets web code onto an iPhone, and what we would do differently next time.
+\end{abstract}
+
+\begin{IEEEkeywords}
+mobile development, offline-first, SocialCalc, Ionic, Capacitor, invoice management, hybrid apps
+\end{IEEEkeywords}
+
+% ============================================================
+\section{Introduction}
+
+Most invoicing apps fall into one of two camps. Cloud-based tools like Zoho Invoice and FreshBooks are polished but require accounts, subscriptions, and internet access. Simple offline tools exist but offer rigid form-based editors that cannot handle custom layouts, formulas, or multi-page invoices.
+
+We wanted something in between: an app that feels native on iOS, works without internet, stores nothing on external servers, and still lets users edit invoices with the flexibility of a spreadsheet. The result is Invoice Suite---a React/Ionic app that runs inside a Capacitor native shell and embeds the SocialCalc spreadsheet engine as its editing core.
+
+The app is currently live on the iOS App Store under the bundle ID \texttt{com.aspiring.invoicesuite}. This paper documents how it was built, the trade-offs we made, and what we learned.
+
+% ============================================================
+\section{Why These Technology Choices}
+
+Before diving into architecture, it is worth explaining \textit{why} we chose this particular stack.
+
+\textbf{Why hybrid (Ionic + Capacitor) instead of SwiftUI?} The spreadsheet engine is written in JavaScript. Rewriting 1.1\,MB of battle-tested spreadsheet code in Swift was not realistic. A hybrid approach lets us run the engine directly in a WebView while still accessing native iOS APIs (camera, file system, share sheet) through Capacitor plugins.
+
+\textbf{Why SocialCalc instead of building a custom editor?} SocialCalc~\cite{audreyt2013} is a proven browser-based spreadsheet engine with formula evaluation, cell formatting, multi-sheet support, and a serialisation format. Wrapping it saved months of development compared to building even a basic grid editor.
+
+\textbf{Why localStorage instead of SQLite?} We initially built around \texttt{@capacitor-community/sqlite}. In practice, the SQLite plugin added complexity (connection management, web-store initialisation, migration scripts) without clear benefits for our data volumes. Invoices, inventory items, and business info are small datasets. We migrated to localStorage-backed repositories, keeping the repository interfaces intact for a potential future switch back.
+
+\textbf{Why Vite?} Fast HMR during development and simple ES module-based builds. The SocialCalc engine is loaded as a side-effect module, so Vite's native ESM handling works well without special bundler configuration.
+
+% ============================================================
+\section{System Architecture}
+
+The codebase is organised into four layers, each with a clear responsibility boundary.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    layer/.style={draw, rounded corners=4pt, minimum width=7cm, minimum height=0.9cm, align=center, font=\small\sffamily},
+    arr/.style={-{Stealth[length=2mm]}, thick, gray}
+]
+\node[layer, fill=blue!12] (ui) at (0,3.6) {\textbf{Pages \& Components} --- what the user sees};
+\node[layer, fill=green!12] (ctx) at (0,2.4) {\textbf{Context \& State} --- shared data across screens};
+\node[layer, fill=orange!12] (svc) at (0,1.2) {\textbf{Services} --- business logic, PDF export, ID generation};
+\node[layer, fill=red!10] (dat) at (0,0) {\textbf{Data Layer} --- repositories, localStorage, static files};
+\draw[arr] (ui) -- (ctx);
+\draw[arr] (ctx) -- (svc);
+\draw[arr] (svc) -- (dat);
+\end{tikzpicture}
+\caption{The four layers of Invoice Suite.}
+\label{fig:layers}
+\end{figure}
+
+\subsection{Pages and Components}
+
+The app has six main screens:
+
+\begin{itemize}
+    \item \textbf{OnboardingPage} --- a first-launch wizard that collects business name, logo, and currency preference.
+    \item \textbf{DashboardHome} --- shows recent invoices, revenue analytics (via Chart.js), and a ``New Invoice'' button.
+    \item \textbf{InvoicePage} --- the main editor. This is the largest file in the project at roughly 2{,}400 lines. It initialises SocialCalc, handles saving, manages the sidebar and modals, and coordinates between the spreadsheet engine and the rest of the app.
+    \item \textbf{InventoryPage} --- CRUD for products and services (name, price, stock).
+    \item \textbf{BusinessInfoPage} --- manages company addresses, logos, and signatures.
+    \item \textbf{SettingsPage} --- currency selection, invoice numbering format, and preferences.
+\end{itemize}
+
+Routing uses \texttt{react-router-dom} v5 with Ionic's \texttt{IonRouterOutlet}. The editor is mounted at \texttt{/app/editor/:fileName} and supports two modes via URL parameters: creating a new invoice from a template (\texttt{?template=<id>}) or opening an existing saved invoice.
+
+\subsection{Context and State Management}
+
+A single React Context (\texttt{InvoiceContext}) holds the global state:
+
+\begin{table}[htbp]
+\centering
+\caption{What lives in InvoiceContext}
+\label{tab:context}
+\small
+\begin{tabular}{@{}lp{5cm}@{}}
+\toprule
+\textbf{Field} & \textbf{What it does} \\
+\midrule
+\texttt{selectedFile} & Name of the currently open invoice \\
+\texttt{billType} & Which template variant (footer) is active \\
+\texttt{activeTemplateData} & The full template object---MSC data, field mappings, footer definitions \\
+\texttt{activeTemplateId} & ID of the template being used \\
+\texttt{currentSheetId} & Which sheet tab is selected in the workbook \\
+\texttt{currency} & ISO 4217 code, e.g. ``INR'' or ``USD'' \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Every field is mirrored to \texttt{localStorage} on change and restored on app launch. This means the app can resume exactly where the user left off without any database queries during startup.
+
+We deliberately avoided heavier state management (Redux, Zustand) because the app has a single primary editing flow. Context is sufficient, and the localStorage sync gives us persistence for free.
+
+\subsection{Services}
+
+The service layer contains logic that does not belong in UI components:
+
+\begin{itemize}
+    \item \texttt{localTemplateService} --- the primary API for saving/loading invoices and templates. It talks to the repositories underneath.
+    \item \texttt{exportAsPdf} / \texttt{exportAllSheetsAsPdf} --- renders the SocialCalc grid to a canvas using \texttt{html2canvas}, then generates a PDF with \texttt{jsPDF}.
+    \item \texttt{InvoiceGenerator} --- creates sequential invoice IDs based on a configurable prefix and counter stored in settings.
+    \item \texttt{SheetChangeMonitor} --- watches for cell edits to trigger auto-save.
+\end{itemize}
+
+\subsection{Data Layer}
+
+All persistent data goes through repository objects that expose a consistent interface: \texttt{getAll()}, \texttt{getById()}, \texttt{save()}, \texttt{delete()}. There are four repositories: \texttt{customerRepository}, \texttt{inventoryRepository}, \texttt{businessInfoRepository}, and \texttt{invoiceRepository}.
+
+Underneath, these repositories read and write to \texttt{localStorage}. The repository abstraction means we could swap in SQLite, IndexedDB, or a REST API without changing any component or service code.
+
+% ============================================================
+\section{Integrating SocialCalc}
+
+This was the most technically challenging part of the project. SocialCalc was designed for desktop browsers with mouse interaction. Making it work well on mobile required several adaptations.
+
+\subsection{Engine Structure}
+
+The SocialCalc engine is split into seven JavaScript files:
+
+\begin{table}[htbp]
+\centering
+\caption{SocialCalc core modules}
+\label{tab:sc}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{File} & \textbf{Size (KB)} \\
+\midrule
+\texttt{table-editor.js} --- grid rendering \& selection & 296 \\
+\texttt{core.js} --- cell model \& sheet operations & 272 \\
+\texttt{spreadsheet-control.js} --- workbook UI & 254 \\
+\texttt{format-number.js} --- number \& currency formatting & 228 \\
+\texttt{constants.js} --- default styles & 54 \\
+\texttt{formula.js} --- formula parser \& evaluator & 51 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+These files are loaded as ES modules and attach themselves to \texttt{window.SocialCalc}. Our entry point (\texttt{socialcalc/index.js}) re-exports the global reference along with 13 adapter modules we wrote.
+
+\subsection{The Adapter Layer}
+
+Our adapter modules sit between the React app and the raw SocialCalc API. The key ones are:
+
+\textbf{Cell editing (\texttt{listeners.js}).} On desktop, SocialCalc opens a browser prompt when you click a cell. On mobile, that is a terrible experience. We intercept the \texttt{ProcessEditorMouseDown} function and instead fire a custom DOM event:
+
+\begin{lstlisting}[language={}]
+window.dispatchEvent(
+  new CustomEvent('socialcalc:cell-edit-request', {
+    detail: { coord, text, okfn, cleanup }
+  })
+);
+\end{lstlisting}
+
+The \texttt{InvoicePage} component listens for this event and opens an Ionic modal (\texttt{CellEditModal}) with a proper text input, keyboard handling, and a done button. When the user confirms, we call the original \texttt{okfn} callback to push the value back into SocialCalc.
+
+\textbf{Touch scrolling (\texttt{touch-scroll.js}).} SocialCalc's built-in touch handling is basic---it registers touches but does not provide smooth, inertial scrolling. Our 15\,KB module patches the touch event pipeline to track velocity, implement momentum decay, and handle edge bouncing. This makes the spreadsheet feel like a native iOS scroll view.
+
+\textbf{Image embedding (\texttt{logos.js}).} Logos and signatures are stored as Base64 strings. The \texttt{addLogo} function takes a cell coordinate and an image data URL, then writes it into the cell using SocialCalc's image cell type. The \texttt{removeLogo} function clears the cell.
+
+\textbf{Initialisation (\texttt{init.js}).} Bootstraps the workbook control, creates the \texttt{tableeditor} DOM element, and loads multi-sheet configuration (MSC) data. This is called once when the InvoicePage mounts.
+
+\subsection{Template Mapping}
+
+The most important design decision in the SocialCalc integration is the \texttt{appMapping} system. Every template includes a JSON object that maps semantic invoice fields to cell coordinates:
+
+\begin{lstlisting}[language={},caption={How a template maps invoice fields to cells}]
+{
+  "sheet1": {
+    "InvoiceNumber": { "cell": "F5" },
+    "Logo": { "type": "image", "cell": "A1" },
+    "BillTo": {
+      "formContent": {
+        "Name":  { "cell": "B12" },
+        "Email": { "cell": "B14" }
+      }
+    },
+    "Items": {
+      "type": "table",
+      "rows": { "start": 18, "end": 27 },
+      "col": {
+        "Description": { "cell": "B18" },
+        "Qty":         { "cell": "D18" },
+        "Price":       { "cell": "E18" }
+      }
+    },
+    "Total": { "cell": "F30" }
+  }
+}
+\end{lstlisting}
+
+This mapping is what allows the sidebar's ``Quick Insert'' feature to work. When a user taps an inventory item in the sidebar, the app:
+
+\begin{enumerate}
+    \item Looks up the Items table mapping for the current sheet.
+    \item Scans rows \texttt{start} through \texttt{end} to find the first empty row.
+    \item Checks whether the template has separate Qty/Price columns (``Detailed'' mode) or just Description/Amount (``Compact'' mode).
+    \item Builds a batch of SocialCalc \texttt{set} commands and executes them in one call.
+\end{enumerate}
+
+This means new templates can be added by editing JSON alone---no code changes needed. The same mapping also powers address insertion, logo placement, total extraction for dashboard analytics, and invoice-ID injection for new invoices.
+
+\subsection{Currency Handling}
+
+When the user changes their currency in Settings, a \texttt{useEffect} hook patches SocialCalc's \texttt{FormatNumber\_defaultCurrency} constant at runtime. We derive the currency symbol from \texttt{Intl.NumberFormat}:
+
+\begin{lstlisting}[language={}]
+const symbol = (0).toLocaleString(undefined, {
+  style: 'currency',
+  currency: currency,
+  minimumFractionDigits: 0
+}).replace(/\d/g, '').trim();
+
+SocialCalc.Constants
+  .FormatNumber_defaultCurrency = symbol;
+\end{lstlisting}
+
+Because SocialCalc may not be initialised when the currency changes, the hook retries up to six times at 500\,ms intervals.
+
+% ============================================================
+\section{Document Storage}
+
+\subsection{What Gets Stored}
+
+Invoice documents are serialised using SocialCalc's native save format---a text-based representation of all cells, formatting, and formulas. Before saving, we URL-encode this string (to safely store it as a JSON value) and bundle it with metadata:
+
+\begin{table}[htbp]
+\centering
+\caption{Invoice record fields}
+\label{tab:invoice}
+\small
+\begin{tabular}{@{}lp{5cm}@{}}
+\toprule
+\textbf{Field} & \textbf{Description} \\
+\midrule
+\texttt{id} / \texttt{name} & Invoice identifier (user-visible) \\
+\texttt{templateId} & Which template was used \\
+\texttt{content} & URL-encoded SocialCalc save string \\
+\texttt{billType} & Footer variant index \\
+\texttt{total} & Extracted numeric total (for dashboard) \\
+\texttt{billToDetails} & Customer info extracted from cells \\
+\texttt{created\_at} & ISO timestamp \\
+\texttt{modified\_at} & ISO timestamp \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The Save Flow}
+
+Saving an invoice involves three steps:
+
+\begin{enumerate}
+    \item \textbf{Force recalculation.} We call \texttt{ExecuteWorkBookControlCommand(\{cmd: "recalc"\})} to ensure all formulas are up to date before serialisation.
+    \item \textbf{Extract metadata.} The total value is read from the mapped Total cell. Bill-To details are read from the BillTo form cells. These are stored alongside the raw content so the dashboard can display invoice summaries without deserialising the full spreadsheet.
+    \item \textbf{Write to storage.} The invoice is saved via \texttt{localTemplateService.saveInvoice()}, which delegates to the invoice repository. For backward compatibility, we also write to a legacy \texttt{Capacitor Preferences}-based store.
+\end{enumerate}
+
+If the user edits the Invoice Number cell to a value different from the current filename, the save function detects this and performs a ``smart rename''---checking for ID collisions before updating the filename and URL.
+
+\subsection{Template Storage}
+
+Templates are read-only static files served from \texttt{/public/templates/}:
+
+\begin{itemize}
+    \item \texttt{meta/<id>-meta.json} --- name, description, preview image, colour tag.
+    \item \texttt{data/<id>.json} --- full payload with \texttt{msc} (multi-sheet configuration), \texttt{appMapping}, and \texttt{footers}.
+\end{itemize}
+
+When a user customises a template, the modified version is saved to localStorage via the \texttt{user\_templates} repository. On load, user templates are checked first, with a fallback to static store templates.
+
+\subsection{Why Not a Database?}
+
+As mentioned earlier, we started with SQLite. The architecture documentation (\texttt{ARCHITECTURE.md}) still reflects the original schema with eight tables. In practice:
+
+\begin{itemize}
+    \item Most users have fewer than 100 invoices---well within localStorage limits (typically 5--10\,MB).
+    \item The SQLite plugin required different initialisation paths for web vs.\ native, a \texttt{jeep-sqlite} custom element for browser testing, and connection lifecycle management.
+    \item Migration from the old Capacitor Preferences storage to SQLite was itself a source of bugs.
+\end{itemize}
+
+We kept the repository interfaces so that re-introducing SQLite (or IndexedDB, or CloudKit) is a one-file-per-repository change.
+
+% ============================================================
+\section{Build and Deployment}
+
+\subsection{Toolchain}
+
+\begin{table}[htbp]
+\centering
+\caption{Build toolchain}
+\label{tab:tools}
+\small
+\begin{tabular}{@{}llr@{}}
+\toprule
+\textbf{Tool} & \textbf{Role} & \textbf{Version} \\
+\midrule
+Vite & Bundler and dev server & 7.3 \\
+TypeScript & Static type checking & 5.9 \\
+React & UI framework & 19.2 \\
+Ionic React & Mobile UI components & 8.7 \\
+Capacitor & Native bridge (iOS/Android) & 8.0 \\
+jsPDF & PDF generation & 4.0 \\
+html2canvas & DOM-to-image rendering & 1.4 \\
+Vitest + Cypress & Unit and E2E testing & 4.0 / 13.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{From Code to App Store}
+
+The deployment pipeline has four steps:
+
+\begin{lstlisting}[language=bash,caption={Full build-to-deploy pipeline}]
+# 1. Type-check and bundle
+npm run build   # runs: tsc && vite build
+
+# 2. Copy web assets into Xcode project
+npx cap sync ios
+
+# 3. Open in Xcode
+npx cap open ios
+
+# 4. Archive and distribute
+# Xcode: Product > Archive > Distribute App
+\end{lstlisting}
+
+Vite builds to \texttt{dist/} with an ES2020 target. In production, \texttt{console} and \texttt{debugger} statements are stripped via esbuild's \texttt{drop} option. Capacitor's sync command copies \texttt{dist/} into the iOS project's web directory and reconciles native plugin versions.
+
+The Capacitor configuration sets \texttt{overlaysWebView: true} for edge-to-edge status bar rendering. We intentionally removed the deprecated \texttt{backgroundColor} property because Android 15 (SDK 35) dropped \texttt{Window.setStatusBarColor}.
+
+\subsection{Development Workflow}
+
+During development, \texttt{npm run dev} starts Vite on port 3000 with hot module replacement. Because SocialCalc mutates global state, HMR sometimes leaves stale state---a hard refresh is occasionally needed. We have considered isolating SocialCalc in an iframe to improve HMR reliability, but have not prioritised this.
+
+Testing uses Vitest for unit tests (with jsdom and \texttt{@testing-library/react}) and Cypress for end-to-end flows.
+
+% ============================================================
+\section{Lessons Learned}
+
+A few observations from building and shipping this app:
+
+\textbf{Wrapping legacy JS is harder than it looks.} SocialCalc works, but it relies heavily on global state (\texttt{window.SocialCalc}), inline DOM manipulation, and synchronous rendering. Integrating it with React's declarative model required careful use of \texttt{useEffect} hooks, polling loops (e.g., waiting for \texttt{SocialCalc.GetCurrentWorkBookControl} to become available), and setTimeout chains for initialisation sequencing.
+
+\textbf{The repository pattern paid off.} Migrating from SQLite to localStorage was painless because no component or service code needed to change---only the repository implementations.
+
+\textbf{URL-encoding content is a trade-off.} URL-encoding the SocialCalc save string makes it safe to store as a JSON value but roughly doubles the storage size. For larger invoices with embedded images, this could become a bottleneck. A Base64 or compression approach would be more space-efficient.
+
+\textbf{Hardware back-button handling on mobile requires thought.} The InvoicePage registers a hardware back-button listener at priority 100 (above the dashboard's priority 10) and implements a modal-dismissal stack: sidebar → menu → cell editor → colour picker → save dialog → navigate back. Getting this ordering right was fiddly but important for the UX.
+
+% ============================================================
+\section{Future Work}
+
+\textbf{Optional cloud sync.} The app already includes \texttt{crypto-js} as a dependency. A planned feature would encrypt invoice data client-side and sync it to iCloud or a lightweight backend, enabling multi-device access while maintaining the privacy-first promise.
+
+\textbf{Android release.} Capacitor's Android support is configured (\texttt{@capacitor/android} is a dependency, HTTPS scheme is set) but the app has not been tested or published on Android. Status bar theming, SQLite initialisation paths, and Play Store compliance are the main remaining tasks.
+
+\textbf{Performance.} The SocialCalc core is 1.1\,MB of JavaScript loaded on every editor open. Lazy-loading the engine behind a route-level code split would improve initial load times. Longer term, compiling the formula parser to WebAssembly could speed up recalculation on large sheets.
+
+\textbf{Collaborative editing.} SocialCalc descends from EtherCalc, which supported real-time collaboration via WebSockets and operational transformation. Re-enabling this for shared invoice editing is technically feasible but would require server infrastructure, conflicting with the offline-first philosophy unless implemented as a peer-to-peer protocol.
+
+\textbf{Template marketplace.} The \texttt{appMapping} schema is standardised enough that community-created templates could be distributed as JSON files. A simple in-app marketplace or import-from-file feature would let users expand their template library.
+
+\textbf{Internationalisation.} The app supports configurable currencies but UI strings are English-only. Adding i18n support and RTL layout would expand the addressable market significantly.
+
+% ============================================================
+\section{Conclusion}
+
+Invoice Suite shows that you can build a capable, offline-first mobile application by combining a legacy open-source engine with modern hybrid-app tooling. The key engineering decisions---embedding SocialCalc rather than building a custom editor, using a JSON-based template mapping system, keeping localStorage with repository abstractions, and adapting desktop interactions for mobile touch---allowed a small team to ship a real product to the App Store.
+
+The architecture is deliberately simple: four layers, one React Context, localStorage for persistence, static files for templates. This simplicity made it possible to iterate quickly, and the repository pattern ensures the architecture can grow when needed.
+
+The source code is available under the MIT License.
+
+% ============================================================
+\begin{thebibliography}{6}
+
+\bibitem{audreyt2013}
+A.~Tang, ``EtherCalc,'' 2013. [Online]. Available: \url{https://ethercalc.net/}
+
+\bibitem{bricklin2007}
+D.~Bricklin, ``WikiCalc and SocialCalc,'' in \textit{Beautiful Code}, O'Reilly Media, 2007, ch.~19.
+
+\bibitem{capacitor2024}
+Ionic Team, ``Capacitor: Cross-platform native runtime,'' 2024. [Online]. Available: \url{https://capacitorjs.com/}
+
+\bibitem{ionic2024}
+Ionic Team, ``Ionic Framework,'' 2024. [Online]. Available: \url{https://ionicframework.com/}
+
+\bibitem{vite2024}
+E.~You, ``Vite: Next generation frontend tooling,'' 2024. [Online]. Available: \url{https://vitejs.dev/}
+
+\bibitem{react2024}
+Meta, ``React,'' 2024. [Online]. Available: \url{https://react.dev/}
+
+\end{thebibliography}
+
+\end{document}
